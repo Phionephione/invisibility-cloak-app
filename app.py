@@ -1,168 +1,136 @@
-from flask import Flask, render_template, Response, jsonify, request
+from flask import Flask, render_template, request
+from flask_socketio import SocketIO, emit
 import cv2
 import numpy as np
-import time
+import base64
 
 app = Flask(__name__)
+# The secret key is needed for session management with SocketIO
+app.config['SECRET_KEY'] = 'your-very-secret-key!' 
+socketio = SocketIO(app)
 
 # --- Global variables for state management ---
-video_capture = None
-background = None
-cloak_active = False
-selected_color = 'red'  # Default color
+# We use a dictionary to store state for each unique user (session ID)
+user_states = {}
 
-def get_camera():
-    """Initializes and returns the camera object if not already active."""
-    global video_capture
-    if video_capture is None or not video_capture.isOpened():
-        video_capture = cv2.VideoCapture(0)
-        # Allow the camera a moment to warm up
-        time.sleep(2.0)
-    return video_capture
+def get_state():
+    """Gets the state for the current user, creating it if it doesn't exist."""
+    session_id = request.sid
+    if session_id not in user_states:
+        user_states[session_id] = {
+            'background': None,
+            'cloak_active': False,
+            'color': 'red'
+        }
+    return user_states[session_id]
 
-def release_camera():
-    """Releases the camera resource, turning it off."""
-    global video_capture
-    if video_capture:
-        video_capture.release()
-        video_capture = None
-        return True
-    return False
+def base64_to_image(base64_string):
+    """Decodes a Base64 string into an OpenCV image (NumPy array)."""
+    # The string comes in the format 'data:image/jpeg;base64,....'
+    # We need to remove the header part
+    encoded_data = base64_string.split(',')[1]
+    nparr = np.frombuffer(base64.b64decode(encoded_data), np.uint8)
+    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    return img
+
+def image_to_base64(img):
+    """Encodes an OpenCV image (NumPy array) into a Base64 string."""
+    _, buffer = cv2.imencode('.jpg', img)
+    return "data:image/jpeg;base64," + base64.b64encode(buffer).decode('utf-8')
 
 def get_color_bounds(color_name):
-    """Returns the lower and upper HSV bounds for a given color name."""
+    # This function remains the same as before
     if color_name == 'red':
-        # Red has two ranges in the HSV space, so we check both
-        lower1 = np.array([0, 120, 70])
-        upper1 = np.array([10, 255, 255])
-        lower2 = np.array([170, 120, 70])
-        upper2 = np.array([180, 255, 255])
+        lower1 = np.array([0, 120, 70]); upper1 = np.array([10, 255, 255])
+        lower2 = np.array([170, 120, 70]); upper2 = np.array([180, 255, 255])
         return [(lower1, upper1), (lower2, upper2)]
     elif color_name == 'green':
-        lower = np.array([40, 40, 40])
-        upper = np.array([80, 255, 255])
+        lower = np.array([40, 40, 40]); upper = np.array([80, 255, 255])
         return [(lower, upper)]
     elif color_name == 'blue':
-        lower = np.array([100, 150, 0])
-        upper = np.array([140, 255, 255])
+        lower = np.array([100, 150, 0]); upper = np.array([140, 255, 255])
         return [(lower, upper)]
     return []
 
-def process_frame(frame):
-    """Applies the invisibility cloak effect for the selected color."""
-    global background, selected_color
-    if background is None:
+def process_frame(frame, state):
+    """Applies the invisibility effect. Now takes the user's state as an argument."""
+    if state['background'] is None:
         return frame
 
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    
-    color_bounds = get_color_bounds(selected_color)
-    if not color_bounds:
-        return frame
+    color_bounds = get_color_bounds(state['color'])
+    if not color_bounds: return frame
 
-    # Create a mask by combining the ranges for the selected color
     mask = cv2.inRange(hsv, color_bounds[0][0], color_bounds[0][1])
-    # If the color (like red) has a second range, add it to the mask
     if len(color_bounds) > 1:
         mask2 = cv2.inRange(hsv, color_bounds[1][0], color_bounds[1][1])
-        mask = mask + mask2
+        mask += mask2
     
-    # Refine the mask to remove small noises
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=2)
     mask = cv2.morphologyEx(mask, cv2.MORPH_DILATE, np.ones((3, 3), np.uint8), iterations=1)
     
-    # Create an inverted mask to select the parts of the image that are NOT the cloak color
     mask_inv = cv2.bitwise_not(mask)
-
-    # Segment out the non-cloak parts of the current frame
     res1 = cv2.bitwise_and(frame, frame, mask=mask_inv)
-    # Get the part of the background that corresponds to the cloak's position
-    res2 = cv2.bitwise_and(background, background, mask=mask)
+    res2 = cv2.bitwise_and(state['background'], state['background'], mask=mask)
     
-    # Combine the two parts to create the final illusion
     return cv2.addWeighted(res1, 1, res2, 1, 0)
 
-def generate_frames():
-    """A generator function that yields video frames to be streamed."""
-    while True:
-        cam = get_camera()
-        if not cam or not cam.isOpened():
-            # If camera was released, stop the generator
-            break
-            
-        success, frame = cam.read()
-        if not success:
-            break
-        else:
-            if cloak_active:
-                frame = process_frame(frame)
-            
-            # Encode the frame as JPEG
-            ret, buffer = cv2.imencode('.jpg', frame)
-            frame_bytes = buffer.tobytes()
-            
-            # Yield the frame in the multipart response format
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-
-# --- Page Routes ---
+# --- Standard Flask Routes to Serve Pages ---
 @app.route('/')
 def index():
-    """Serves the landing page where users select the cloak color."""
-    global selected_color
-    # Reset to default color every time the user visits the home page for a clean start
-    selected_color = 'red' 
-    release_camera() # Ensure camera is off
     return render_template('start.html')
 
 @app.route('/cloak')
 def cloak_page():
-    """Serves the main application page."""
     return render_template('cloak.html')
 
-# --- API and Video Routes ---
-@app.route('/video_feed')
-def video_feed():
-    """The video streaming route that the `<img>` tag in the HTML points to."""
-    return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
+# --- SocketIO Event Handlers for Real-Time Communication ---
+@socketio.on('connect')
+def handle_connect():
+    """A new user has connected."""
+    print(f'Client connected: {request.sid}')
+    get_state() # Initialize state for the new user
 
-@app.route('/stop_camera', methods=['POST'])
-def stop_camera_route():
-    """API endpoint to stop the camera feed."""
-    if release_camera():
-        return jsonify({'status': 'success', 'message': 'Camera stopped.'})
-    return jsonify({'status': 'error', 'message': 'Camera was not active.'})
+@socketio.on('disconnect')
+def handle_disconnect():
+    """A user has disconnected."""
+    print(f'Client disconnected: {request.sid}')
+    if request.sid in user_states:
+        del user_states[request.sid] # Clean up their state
 
-@app.route('/set_color', methods=['POST'])
-def set_color_route():
-    """API endpoint to set the cloak color from the frontend."""
-    global selected_color
-    data = request.get_json()
-    color = data.get('color')
-    if color in ['red', 'green', 'blue']:
-        selected_color = color
-        return jsonify({'status': 'success', 'message': f'Cloak color set to {color}.'})
-    return jsonify({'status': 'error', 'message': 'Invalid color specified.'})
+@socketio.on('set_color')
+def handle_set_color(data):
+    """User selected a color from the landing page."""
+    state = get_state()
+    state['color'] = data.get('color', 'red')
 
-@app.route('/capture_background', methods=['POST'])
-def capture_background_route():
-    """API endpoint to capture the background frame."""
-    global background
-    cam = get_camera()
-    success, frame = cam.read()
-    if success:
-        background = frame
-        return jsonify({'status': 'success', 'message': 'Background captured!'})
-    return jsonify({'status': 'error', 'message': 'Could not capture background.'})
+@socketio.on('capture_background')
+def handle_capture_background(data):
+    """User wants to capture the background."""
+    state = get_state()
+    frame = base64_to_image(data)
+    state['background'] = frame
+    emit('status_update', {'message': 'Scenery captured! You may now activate the cloak.'})
 
-@app.route('/toggle_cloak', methods=['POST'])
-def toggle_cloak_route():
-    """API endpoint to toggle the cloak effect on or off."""
-    global cloak_active
-    cloak_active = not cloak_active
-    return jsonify({'status': 'success', 'cloak_active': cloak_active})
+@socketio.on('toggle_cloak')
+def handle_toggle_cloak():
+    """User toggled the cloak effect."""
+    state = get_state()
+    state['cloak_active'] = not state['cloak_active']
+
+@socketio.on('image')
+def handle_image(data):
+    """This is the main processing loop. Receives an image, processes it, and sends it back."""
+    state = get_state()
+    frame = base64_to_image(data)
+    
+    processed_frame = frame
+    if state['cloak_active']:
+        processed_frame = process_frame(frame, state)
+        
+    # Send the processed image back to the same client
+    emit('response_back', image_to_base64(processed_frame))
 
 if __name__ == '__main__':
-    # The app is run with debug=True for development. 
-    # For a real deployment, a production web server like Gunicorn should be used.
-    app.run(debug=True)
+    # Use socketio.run() instead of app.run() for local testing
+    socketio.run(app, debug=True)
